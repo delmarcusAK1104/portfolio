@@ -22,10 +22,27 @@ const CONFIG = {
   haze: 0xb4cfe6,
   // Wheel contact points in the car's frame, in metres
   frontAxle: 1.615, rearAxle: -1.785, halfTrack: 0.76, wheelRadius: 0.36,
-  visibleSpin: 8,    // radians a second
+  // Tyre lettering: readable below the first speed, fully blurred above the second (km/h).
+  lettering: { readable: 110, blurred: 150, spin: 6 }, // spin: radians a second while readable
+  shutter: 1 / 100,  // seconds; how long the 'camera' sees the wheels turn, which sets their blur
 };
 const GROUND = { Sepang1651Mtl: 14, Sepang1641Mtl: 6 }; // grass, gravel
 const ROAD_SHADES = { Sepang1401Mtl: 0.5, Sepang271Mtl: 0.55 }; // match the other asphalt layers to the main one
+// The Malaysian flag painted on the hillside, in clean, bright colours instead of the model's faded pebbles.
+const FLAG = { Sepang291Mtl: 0xd4141f, Sepang381Mtl: 0xf6f6f4, Sepang311Mtl: 0x173f9e, Sepang301Mtl: 0xffcf1f, Sepang331Mtl: 0x2fa866 };
+const FLAG_AREA = new THREE.Box3(new THREE.Vector3(540, 90, 40), new THREE.Vector3(612, 115, 110));
+const LEFT_OUT = 'Sepang751Mtl'; // the TV crews' hired lifts, which only stand there on race weekends
+// The model's Assetto Corsa boards show the F1 logo instead (material: picture width / height).
+const F1_BOARDS = { Sepang531Mtl: 4, Sepang1081Mtl: 2 };
+// The wide banners, as you read them: left end (x, z), right end (x, z), bottom and top, in metres.
+const BANNERS = [
+  [-68.76, -169.85, -59.02, -125.63, 109.16, 111.76],
+  [-28.18, 333.46, -3.1, 329.08, 112.72, 114.75],
+  [294.72, -219.06, 300.65, -185.52, 109.02, 111.18],
+  [299.34, 327.87, 307.33, 352.04, 96.3, 98.34],
+  [308.72, 351.68, 300.72, 327.5, 96.3, 98.34],
+];
+const F1_LOGO = 'M9.6 11.24h7.91L19.75 9H9.39c-2.85 0-3.62.34-5.17 1.81C2.71 12.3 0 15 0 15h3.38c.77-.75 2.2-2.13 2.85-2.75.92-.87 1.37-1.01 3.37-1.01zM20.39 9l-6 6H18l6-6h-3.61zm-3.25 2.61H9.88c-2.22 0-2.6.12-3.55 1.07C5.44 13.57 4 15 4 15h3.15l.75-.75c.49-.49.75-.55 1.78-.55h5.37l2.09-2.09z';
 const WHEEL_MATERIALS = /wheel_hub|discs|sidewall|tread/;
 const SHADOW_MATERIALS = /paint|carbon[123]\.|generics\.|detail|sidewall|tread/; // the small parts' shadows can't be seen
 
@@ -98,6 +115,27 @@ function contactShadow() {
   return plane;
 }
 
+// F1 red logo on black, repeated evenly across. tall is the logo's share of the board's height.
+// The logo is 24 x 6 units, centred on (12, 12).
+function f1Board(shape, count = 1, tall = 0.62) {
+  const c = document.createElement('canvas'), g = c.getContext('2d');
+  c.width = 1024 * Math.min(count, 2);
+  c.height = c.width / shape;
+  g.fillStyle = '#000';
+  g.fillRect(0, 0, c.width, c.height);
+  const scale = Math.min(c.width / count * 0.8 / 24, c.height * tall / 6);
+  g.fillStyle = '#e10600';
+  for (let n = 0; n < count; n++) {
+    g.setTransform(scale, 0, 0, scale, c.width * (n + 0.5) / count - 12 * scale, c.height / 2 - 12 * scale);
+    g.fill(new Path2D(F1_LOGO));
+  }
+  const map = new THREE.CanvasTexture(c);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.flipY = false;
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  return map;
+}
+
 export async function startOpener(canvas) {
   const here = new URL('.', import.meta.url);
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
@@ -142,13 +180,15 @@ export async function startOpener(canvas) {
   const track = trackFile.scene, trackMeshes = [];
   const anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
   track.traverse(o => {
-    if (!o.isMesh) return;
+    if (!o.isMesh || o.material.name === LEFT_OUT) return;
     o.geometry.computeBoundsTree();
     trackMeshes.push(o);
     // Matt shading is all the track needs, and it is much quicker to draw.
-    const { name, map, color, transparent, opacity, alphaTest, side } = o.material;
+    const { name, color, transparent, opacity, alphaTest, side } = o.material;
+    const map = F1_BOARDS[name] ? f1Board(F1_BOARDS[name]) : o.material.map;
     const m = o.material = new THREE.MeshLambertMaterial({ name, map, color, transparent, opacity, alphaTest, side });
     m.depthWrite = !transparent;
+    if (F1_BOARDS[name]) { m.emissiveMap = map; m.emissive.setScalar(0.6); } // keeps the red bright on the shaded side
     if (ROAD_SHADES[name]) m.color.multiplyScalar(ROAD_SHADES[name]);
     if (map) map.anisotropy = anisotropy;
     if (m.transparent) { m.polygonOffset = true; m.polygonOffsetFactor = m.polygonOffsetUnits = -1; } // painted lines and rubber
@@ -172,26 +212,57 @@ export async function startOpener(canvas) {
   // What is drawn is the same track in 150 m tiles, so tiles out of view cost nothing.
   for (const mesh of trackMeshes) scene.add(...tiles(mesh, 150));
 
+  // Which wide banner a point is on, and where: 0 to 1 from the left, 0 to 1 from the top.
+  function onBanner(v) {
+    for (const [n, [x0, z0, x1, z1, low, high]] of BANNERS.entries()) {
+      const dx = x1 - x0, dz = z1 - z0, long = Math.hypot(dx, dz);
+      const along = ((v.x - x0) * dx + (v.z - z0) * dz) / long, off = Math.abs((v.x - x0) * dz - (v.z - z0) * dx) / long;
+      if (off < 0.4 && along > -0.4 && along < long + 0.4 && v.y > low - 0.3 && v.y < high + 0.3) {
+        return { n, u: along / long, v: (high - v.y) / (high - low) };
+      }
+    }
+    return null;
+  }
+  function bannerPaint({ side, clippingPlanes, clipIntersection }, n) {
+    const [x0, z0, x1, z1, low, high] = BANNERS[n], map = f1Board(Math.hypot(x1 - x0, z1 - z0) / (high - low), 3, 0.44);
+    map.anisotropy = anisotropy;
+    return new THREE.MeshLambertMaterial({ map, emissiveMap: map, emissive: 0x999999, side, clippingPlanes, clipIntersection });
+  }
+
   function tiles(mesh, size) {
     const g = mesh.geometry, p = g.attributes.position, index = g.index.array, cells = new Map(), v = new THREE.Vector3();
+    const banner = [];
+    if (mesh.material.name === 'Sepang531Mtl') for (let i = 0; i < p.count; i++) {
+      const at = onBanner(v.fromBufferAttribute(p, i).applyMatrix4(mesh.matrixWorld));
+      if (at) { banner[i] = at.n; g.attributes.uv.setXY(i, at.u, at.v); }
+    }
     for (let i = 0; i < index.length; i += 3) {
       v.fromBufferAttribute(p, index[i]).applyMatrix4(mesh.matrixWorld);
-      const id = Math.floor(v.x / size) + ',' + Math.floor(v.z / size);
+      const inFlag = FLAG[mesh.material.name] && FLAG_AREA.containsPoint(v);
+      const id = inFlag ? 'flag' : index[i] in banner ? banner[index[i]] : Math.floor(v.x / size) + ',' + Math.floor(v.z / size);
       if (!cells.has(id)) cells.set(id, []);
       cells.get(id).push(index[i], index[i + 1], index[i + 2]);
     }
-    return [...cells.values()].map(list => {
+    return [...cells].map(([id, list]) => {
       const part = new THREE.BufferGeometry(), box = new THREE.Box3();
       for (const name in g.attributes) part.setAttribute(name, g.attributes[name]);
       part.setIndex(new THREE.BufferAttribute(new index.constructor(list), 1));
       for (const n of list) box.expandByPoint(v.fromBufferAttribute(p, n));
       part.boundingBox = box;
       part.boundingSphere = box.getBoundingSphere(new THREE.Sphere());
-      const tile = new THREE.Mesh(part, mesh.material);
+      const tile = new THREE.Mesh(part, id === 'flag' ? flagPaint(mesh.material) : typeof id === 'number' ? bannerPaint(mesh.material, id) : mesh.material);
       tile.matrixAutoUpdate = false;
       tile.matrix.copy(mesh.matrixWorld);
       tile.receiveShadow = true;
       return tile;
+    });
+  }
+
+  // Flat colour that the hillside's own shade can't dull.
+  function flagPaint({ name, side, clippingPlanes, clipIntersection }) {
+    return new THREE.MeshBasicMaterial({
+      name, side, clippingPlanes, clipIntersection, color: FLAG[name], toneMapped: false,
+      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
     });
   }
 
@@ -258,21 +329,21 @@ export async function startOpener(canvas) {
       mesh.removeFromParent();
     }
     const wheels = corners.map(({ parts, box, side, end }) => {
-      // pivot steers the wheel left and right, axle leans it (camber), spinner rolls it.
-      const pivot = new THREE.Group(), axle = new THREE.Group(), spinner = new THREE.Group();
+      // pivot steers the wheel left and right, axle leans it (camber). The rolling is drawn by blurWheels.
+      const pivot = new THREE.Group(), axle = new THREE.Group();
       const centre = box.getCenter(new THREE.Vector3());
       pivot.position.copy(centre);
-      pivot.add(axle.add(spinner));
+      pivot.add(axle);
       for (const part of parts) part.geometry.translate(-centre.x, -centre.y, -centre.z);
-      // Straighten the parts so they spin true, and lean the axle by the same angle instead.
+      // Straighten the parts, and lean the axle by the same angle instead.
       axle.rotation.z = lean(parts.filter(part => /tread|sidewall/.test(part.material.name)));
       for (const part of parts) {
         part.geometry.rotateZ(-axle.rotation.z);
         part.castShadow = SHADOW_MATERIALS.test(part.material.name);
         part.receiveShadow = true;
-        spinner.add(part);
+        axle.add(part);
       }
-      return { pivot, axle, spinner, parts, side, front: end > 0 };
+      return { pivot, axle, parts, side, front: end > 0 };
     });
     blurWheels(wheels);
     return wheels;
@@ -291,8 +362,9 @@ export async function startOpener(canvas) {
     return Math.atan2(-2 * (xy - x * y / n), (yy - y * y / n) - (xx - x * x / n)) / 2;
   }
 
-  // At racing speed a wheel turns more than half way round between two frames, so sharp lettering
-  // and spokes would flicker. Like a real camera, show them smeared into rings instead.
+  // The wheels roll at the car's true speed, up to 40 turns a second. Turning the model that fast would
+  // flicker, so the wheels stay still and what is painted on them turns, blurred as a camera would see it.
+  // In slow corners the turning is slowed down so the lettering can be read (CONFIG.lettering).
   function blurWheels(wheels) {
     const R = CONFIG.wheelRadius, size = 256, rings = 64;
     // Photograph the outer face of a wheel, then average the colour around each ring.
@@ -322,22 +394,66 @@ export async function startOpener(canvas) {
     smear.magFilter = smear.minFilter = THREE.LinearFilter;
     smear.needsUpdate = true;
 
-    // Tyres: swap the lettering for the rings.
-    const tyres = new Set(wheels.flatMap(w => w.parts).map(part => part.material).filter(m => /tread|sidewall/.test(m.name)));
-    for (const m of tyres) {
-      m.normalScale.set(0, 0);
-      m.onBeforeCompile = shader => {
-        shader.uniforms.smear = { value: smear };
-        shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nvarying vec2 wheelAt;')
-          .replace('#include <begin_vertex>', '#include <begin_vertex>\nwheelAt = position.yz;');
-        shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec2 wheelAt;\nuniform sampler2D smear;')
-          .replace('#include <map_fragment>', `diffuseColor.rgb = texture2D(smear, vec2(length(wheelAt) / ${R.toFixed(3)}, 0.5)).rgb;`);
-      };
-      m.needsUpdate = true;
+    // Tyres: unroll the lettering of each one into a strip (angle across, radius up). The shader then
+    // averages the part of the strip that passes each point while the shutter is open.
+    const inner = 0.2, unroll = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+      uniforms: { photo: { value: null } }, depthTest: false, toneMapped: false,
+      vertexShader: 'varying vec2 at; void main() { at = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: `varying vec2 at; uniform sampler2D photo;
+        void main() {
+          float a = at.x * 6.2831853, r = mix(${inner.toFixed(3)}, ${R.toFixed(3)}, at.y) / ${R.toFixed(3)};
+          gl_FragColor = texture2D(photo, vec2(0.5 - 0.5 * r * sin(a), 0.5 + 0.5 * r * cos(a)));
+        }`,
+    }));
+    // The same strip averaged over a whole turn: the ring seen at high speed.
+    const average = unroll.clone();
+    average.material = unroll.material.clone();
+    average.material.fragmentShader = `varying vec2 at; uniform sampler2D photo;
+      void main() {
+        vec3 sum = vec3(0.0);
+        for (int i = 0; i < 1024; i++) sum += textureLod(photo, vec2((float(i) + 0.5) / 1024.0, at.y), 0.0).rgb;
+        gl_FragColor = vec4(sum / 1024.0, 1.0);
+      }`;
+    unroll.frustumCulled = average.frustumCulled = false;
+    const unrollScene = new THREE.Scene().add(unroll), averageScene = new THREE.Scene().add(average);
+    for (const w of wheels) {
+      const face = new THREE.Scene(), tyre = w.parts.filter(part => /tread|sidewall/.test(part.material.name));
+      for (const part of tyre) face.add(new THREE.Mesh(part.geometry, new THREE.MeshBasicMaterial({ map: part.material.map })));
+      const flat = new THREE.WebGLRenderTarget(1024, 1024, { type: THREE.HalfFloatType });
+      const strip = new THREE.WebGLRenderTarget(2048, 96, { type: THREE.HalfFloatType, depthBuffer: false, wrapS: THREE.RepeatWrapping });
+      renderer.setRenderTarget(flat);
+      renderer.render(face, view); // the camera only ever sees the wheels from the car's left
+      unroll.material.uniforms.photo.value = flat.texture;
+      renderer.setRenderTarget(strip);
+      renderer.render(unrollScene, view);
+      const ring = new THREE.WebGLRenderTarget(1, 96, { type: THREE.HalfFloatType, depthBuffer: false });
+      average.material.uniforms.photo.value = strip.texture;
+      renderer.setRenderTarget(ring);
+      renderer.render(averageScene, view);
+      renderer.setRenderTarget(null);
+      flat.dispose();
+      w.turn = { value: 0 };
+      w.blur = { value: 0 };
+      w.closed = { value: 0 };
+      for (const part of tyre) {
+        const m = part.material = part.material.clone();
+        m.normalScale.set(0, 0);
+        m.onBeforeCompile = shader => {
+          Object.assign(shader.uniforms, { strip: { value: strip.texture }, ring: { value: ring.texture }, turn: w.turn, blur: w.blur, closed: w.closed });
+          shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nvarying vec2 wheelAt;')
+            .replace('#include <begin_vertex>', '#include <begin_vertex>\nwheelAt = position.yz;');
+          shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec2 wheelAt;\nuniform sampler2D strip, ring;\nuniform float turn, blur, closed;')
+            .replace('#include <map_fragment>', `
+              float angle = atan(wheelAt.y, wheelAt.x) - turn, high = clamp((length(wheelAt) - ${inner.toFixed(3)}) / ${(R - inner).toFixed(3)}, 0.01, 0.97);
+              vec3 seen = vec3(0.0);
+              for (int i = 0; i < 48; i++) seen += textureLod(strip, vec2((angle + blur * ((float(i) + 0.5) / 48.0 - 0.5)) / 6.2831853, high), 0.0).rgb;
+              diffuseColor.rgb = mix(seen / 48.0, textureLod(ring, vec2(0.5, high), 0.0).rgb, closed);`);
+        };
+      }
     }
 
-    // Rims: cover the spokes with the shape they sweep out, leaving them faintly visible.
-    const cover = new THREE.MeshStandardMaterial({ map: smear, roughness: 0.55, envMap: daylight, envMapIntensity: 0.85, transparent: true, opacity: 0.85, depthWrite: false, side: THREE.DoubleSide });
+    // Rims: cover the spokes with the shape they sweep out.
+    const cover = new THREE.MeshStandardMaterial({ map: smear, roughness: 0.55, envMap: daylight, envMapIntensity: 0.85, side: THREE.DoubleSide });
     for (const w of wheels) {
       const hub = w.parts.find(part => /wheel_hub/.test(part.material.name)).geometry, p = hub.attributes.position;
       const steps = 14, edge = 0.245, reach = new Array(steps + 1).fill(-1);
@@ -429,11 +545,16 @@ export async function startOpener(canvas) {
     car.quaternion.copy(carTurn);
     body.rotation.x = pitch; // only the body tips; the tyres stay on the road
 
-    // The spokes behind the blur turn at a pace the screen can show without flicker.
-    spin = (spin + Math.min(speed / CONFIG.wheelRadius, CONFIG.visibleSpin) * dt) % (Math.PI * 2);
+    // At true speed the lettering could never be read, so in slow corners the wheels are shown turning
+    // slowly. As the car speeds up they blend into their true speed, blurred to a full ring.
+    const { readable, blurred, spin: slowSpin } = CONFIG.lettering, haste = THREE.MathUtils.smoothstep(speed * 3.6, readable, blurred);
+    const rolling = THREE.MathUtils.lerp(slowSpin, speed / CONFIG.wheelRadius, haste ** 3), streak = Math.max(0.008, rolling * CONFIG.shutter * haste); // never quite 0, to keep edges smooth
+    spin = (spin + rolling * dt) % (Math.PI * 2);
     steering += (steer - steering) * (first ? 1 : 1 - Math.exp(-9 * dt));
     for (const w of wheels) {
-      w.spinner.rotation.x = spin;
+      w.turn.value = spin;
+      w.blur.value = streak;
+      w.closed.value = THREE.MathUtils.smoothstep(haste, 0.15, 0.85);
       if (w.front) w.pivot.rotation.y = steering;
     }
   }
